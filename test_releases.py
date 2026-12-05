@@ -1,3 +1,4 @@
+import itertools
 import json
 import sqlite3
 import unittest
@@ -7,7 +8,8 @@ from tempfile import TemporaryDirectory
 
 from demo import PLATFORMS, exercise
 from releases import (Damaged, Incomplete, NoRoute, Conflict, Registry,
-                      checksum)
+                      checksum, DATA_PIECES, PARITY_PIECES, TOTAL_PIECES,
+                      MANIFEST_LIMIT, ARTIFACT_LIMIT)
 
 
 class RegistryTests(unittest.TestCase):
@@ -382,6 +384,306 @@ class UpgradeRunTests(unittest.TestCase):
                 registry.run(plan, driver)
             self.assertEqual(driver.journal(), [])
             self.assertEqual(driver.read(), START)
+
+
+class OfflineBundleTests(unittest.TestCase):
+    PLATS = ('amd64', 'arm64', 'riscv64')
+    PAYLOAD = {name: ('r2:' + name).encode().ljust(16, b'-') for name in PLATS}
+
+    def _publisher(self, temp):
+        registry = Registry(Path(temp) / 'pub.db', self.PLATS)
+        for platform in self.PLATS:
+            registry.stage('r1', platform, b'r1:' + platform.encode())
+        registry.activate('r1')
+        for platform in self.PLATS:
+            registry.stage('r2', platform, self.PAYLOAD[platform])
+        return registry
+
+    def _mirror(self, temp, name='mirror.db'):
+        registry = Registry(Path(temp) / name, self.PLATS)
+        for platform in self.PLATS:
+            registry.stage('r1', platform, b'old:' + platform.encode())
+        registry.activate('r1')
+        return registry
+
+    def _bundle(self, registry):
+        manifest_bytes, parts = registry.export_bundle('r2')
+        manifest = json.loads(manifest_bytes)
+        self.assertEqual(set(manifest),
+                         {'version', 'revision', 'platforms', 'pieces', 'codec', 'codec_params'})
+        self.assertEqual(manifest['version'], 1)
+        self.assertEqual(manifest['revision'], 'r2')
+        self.assertEqual([entry['platform'] for entry in manifest['platforms']],
+                         sorted(self.PLATS))
+        self.assertEqual(
+            manifest['platforms'],
+            [{'platform': name, 'size': 16, 'sha256': checksum(self.PAYLOAD[name])}
+             for name in sorted(self.PLATS)])
+        self.assertEqual(len(manifest['pieces']), TOTAL_PIECES)
+        self.assertEqual(manifest['pieces'],
+                         [checksum(parts[index]) for index in range(TOTAL_PIECES)])
+        self.assertTrue(manifest['codec'])
+        self.assertIsInstance(manifest['codec_params'], dict)
+        self.assertEqual(sorted(parts), list(range(TOTAL_PIECES)))
+        width = max(1, (48 + DATA_PIECES - 1) // DATA_PIECES)
+        self.assertTrue(all(len(piece) == width for piece in parts.values()))
+        self.assertLessEqual(
+            len(manifest_bytes) + TOTAL_PIECES * width,
+            MANIFEST_LIMIT + TOTAL_PIECES * width)
+        self.assertLessEqual(len(manifest_bytes), MANIFEST_LIMIT)
+        return manifest_bytes, parts
+
+    def test_export_manifest_shape_and_budget(self):
+        with TemporaryDirectory() as temp:
+            publisher = self._publisher(temp)
+            self._bundle(publisher)
+            # An unactivated revision may be exported, a missing one may not.
+            with self.assertRaises(Incomplete):
+                publisher.export_bundle('r3')
+
+    def test_export_rejects_damaged_stored_bytes(self):
+        with TemporaryDirectory() as temp:
+            publisher = self._publisher(temp)
+            path = Path(temp) / 'pub.db'
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute('UPDATE candidates SET data=? WHERE revision=? AND platform=?',
+                           (b'broken', 'r2', 'arm64'))
+            with self.assertRaises(Damaged):
+                publisher.export_bundle('r2')
+
+    def test_recovery_with_lost_and_corrupt_pieces_then_full_matrix(self):
+        with TemporaryDirectory() as temp:
+            manifest_bytes, parts = self._bundle(self._publisher(temp))
+            mirror = self._mirror(temp)
+            damaged = dict(parts)
+            del damaged[0]
+            damaged[1] = b'!' * len(parts[1])  # wrong bytes -> treated as lost
+            self.assertEqual(mirror.import_bundle(manifest_bytes, damaged), 'r2')
+            reopened = Registry(Path(temp) / 'mirror.db', self.PLATS)
+            for platform in self.PLATS:
+                artifact = reopened.fetch(platform)
+                self.assertEqual(artifact.revision, 'r2')
+                self.assertEqual(artifact.data, self.PAYLOAD[platform])
+
+    def test_every_pair_of_piece_losses_recovers(self):
+        with TemporaryDirectory() as temp:
+            manifest_bytes, parts = self._bundle(self._publisher(temp))
+            for lost in itertools.combinations(range(TOTAL_PIECES), 2):
+                mirror = self._mirror(temp, 'pair-%d-%d.db' % lost)
+                surviving = {index: piece for index, piece in parts.items()
+                             if index not in lost}
+                self.assertEqual(mirror.import_bundle(manifest_bytes, surviving), 'r2')
+                for platform in self.PLATS:
+                    self.assertEqual(mirror.fetch(platform).data, self.PAYLOAD[platform])
+
+    def test_parity_and_data_piece_gone_without_local_artifacts_is_incomplete(self):
+        with TemporaryDirectory() as temp:
+            manifest_bytes, parts = self._bundle(self._publisher(temp))
+            mirror = self._mirror(temp)
+            path = Path(temp) / 'mirror.db'
+            residual = {index: parts[index] for index in range(DATA_PIECES) if index != 0}
+            with closing(sqlite3.connect(path)) as db:
+                before = db.execute('SELECT COUNT(*) FROM candidates').fetchone()[0]
+                active_before = db.execute('SELECT revision FROM active').fetchone()[0]
+            with self.assertRaises(Incomplete):
+                mirror.import_bundle(manifest_bytes, residual)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM candidates').fetchone()[0], before)
+                self.assertEqual(db.execute('SELECT revision FROM active').fetchone()[0], 'r1')
+            # A correct recorded digest alone (bytes missing from the medium)
+            # still cannot cover the piece: Incomplete and again no new writes.
+            mirror.stage('r2', 'amd64', self.PAYLOAD['amd64'])
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute('DELETE FROM candidates WHERE revision=? AND platform=?',
+                           ('r2', 'amd64'))
+                db.execute('INSERT INTO candidates VALUES (?,?,?,?)',
+                           ('r2', 'amd64', checksum(self.PAYLOAD['amd64']), b''))
+            with closing(sqlite3.connect(path)) as db:
+                before = db.execute('SELECT COUNT(*) FROM candidates').fetchone()[0]
+            with self.assertRaises(Incomplete):
+                mirror.import_bundle(manifest_bytes, residual)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM candidates').fetchone()[0], before)
+                self.assertEqual(db.execute('SELECT revision FROM active').fetchone()[0], 'r1')
+
+    def test_local_artifacts_fill_gap_and_repair_corrupt_candidate(self):
+        with TemporaryDirectory() as temp:
+            manifest_bytes, parts = self._bundle(self._publisher(temp))
+            mirror = self._mirror(temp)
+            path = Path(temp) / 'mirror.db'
+            residual = {index: parts[index] for index in range(DATA_PIECES) if index != 0}
+            mirror.stage('r2', 'amd64', self.PAYLOAD['amd64'])
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute('INSERT INTO candidates VALUES (?,?,?,?)',
+                           ('r2', 'arm64', checksum(self.PAYLOAD['arm64']), b'tampered-bytes!'))
+            self.assertEqual(mirror.import_bundle(manifest_bytes, residual), 'r2')
+            reopened = Registry(path, self.PLATS)
+            for platform in self.PLATS:
+                self.assertEqual(reopened.fetch(platform).data, self.PAYLOAD[platform])
+            # Repeating the same import is idempotent.
+            self.assertEqual(reopened.import_bundle(manifest_bytes, parts), 'r2')
+
+    def test_digest_conflict_is_reported_and_state_is_preserved(self):
+        with TemporaryDirectory() as temp:
+            manifest_bytes, parts = self._bundle(self._publisher(temp))
+            mirror = self._mirror(temp)
+            path = Path(temp) / 'mirror.db'
+            other = bytes(byte ^ 1 for byte in self.PAYLOAD['riscv64'])
+            self.assertEqual(len(other), len(self.PAYLOAD['riscv64']))
+            self.assertNotEqual(checksum(other), checksum(self.PAYLOAD['riscv64']))
+            mirror.stage('r2', 'riscv64', other)
+            with closing(sqlite3.connect(path)) as db:
+                candidates = db.execute(
+                    'SELECT revision,platform,digest,data FROM candidates ORDER BY 1,2').fetchall()
+                active = db.execute('SELECT revision FROM active').fetchone()
+            with self.assertRaises(Conflict):
+                mirror.import_bundle(manifest_bytes, parts)
+            # Identity conflicts take priority over missing/corrupt pieces too.
+            lossy = {index: piece for index, piece in parts.items()
+                     if index not in (0, 1, DATA_PIECES)}
+            with self.assertRaises(Conflict):
+                mirror.import_bundle(manifest_bytes, lossy)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(
+                    db.execute('SELECT revision,platform,digest,data FROM candidates '
+                               'ORDER BY 1,2').fetchall(), candidates)
+                self.assertEqual(db.execute('SELECT revision FROM active').fetchone(), active)
+
+    def test_invalid_manifests_and_parts_raise_value_error(self):
+        with TemporaryDirectory() as temp:
+            manifest_bytes, parts = self._bundle(self._publisher(temp))
+            manifest = json.loads(manifest_bytes)
+            mirror = self._mirror(temp)
+
+            def mangle(**changes):
+                clone = dict(manifest)
+                clone.update(changes)
+                return json.dumps(clone, separators=(',', ':')).encode('utf-8')
+
+            bad_manifests = [
+                b'not json',
+                json.dumps(manifest).encode('utf-16'),
+                mangle(version=2),
+                mangle(revision=''),
+                mangle(revision='x' * 129),
+                mangle(platforms=[]),
+                mangle(platforms=manifest['platforms'][:2]),
+                mangle(platforms=[dict(entry, sha256='ABC' + '0' * 61)
+                                  for entry in manifest['platforms']]),
+                mangle(platforms=list(reversed(manifest['platforms']))),
+                mangle(platforms=[dict(entry, size=-1) for entry in manifest['platforms']]),
+                mangle(pieces=manifest['pieces'][:-1]),
+                mangle(pieces=[piece.upper() for piece in manifest['pieces']]),
+                mangle(codec=''),
+                mangle(codec='something-else'),
+                mangle(codec_params={'data_pieces': 12, 'parity_pieces': 8}),
+            ]
+            for bad in bad_manifests:
+                with self.assertRaises(ValueError):
+                    mirror.import_bundle(bad, parts)
+            with self.assertRaises(ValueError):
+                mirror.import_bundle(manifest_bytes, [])  # parts not a dict
+            with self.assertRaises(ValueError):
+                mirror.import_bundle(manifest_bytes, {**parts, TOTAL_PIECES: b'x'})
+            with self.assertRaises(ValueError):
+                mirror.import_bundle(manifest_bytes, {'0': parts[0]})
+            # codec_params is optional; the piece count must still match.
+            no_params = {key: value for key, value in manifest.items()
+                         if key != 'codec_params'}
+            self.assertEqual(
+                mirror.import_bundle(json.dumps(no_params, separators=(',', ':')).encode('utf-8'),
+                                     parts), 'r2')
+            # Wrong length / bad digest are lost pieces, not ValueErrors.
+            bad_parts = dict(parts)
+            bad_parts[2] = parts[2] + b'x'
+            bad_parts[3] = b'0' * len(parts[3])
+            self.assertEqual(mirror.import_bundle(manifest_bytes, bad_parts), 'r2')
+
+    def test_bundle_for_other_platform_matrix_is_rejected(self):
+        with TemporaryDirectory() as temp:
+            manifest_bytes, parts = self._bundle(self._publisher(temp))
+            other = Registry(Path(temp) / 'other.db', ('amd64', 'arm64'))
+            with self.assertRaises(ValueError):
+                other.import_bundle(manifest_bytes, parts)
+
+    def test_empty_artifacts_round_trip(self):
+        with TemporaryDirectory() as temp:
+            publisher = Registry(Path(temp) / 'pub.db', ('only',))
+            publisher.stage('r1', 'only', b'bootstrap')
+            publisher.activate('r1')
+            publisher.stage('r2', 'only', b'')
+            manifest_bytes, parts = publisher.export_bundle('r2')
+            manifest = json.loads(manifest_bytes)
+            self.assertEqual(manifest['platforms'][0]['size'], 0)
+            mirror = Registry(Path(temp) / 'mirror.db', ('only',))
+            mirror.stage('r1', 'only', b'bootstrap')
+            mirror.activate('r1')
+            residual = {index: parts[index] for index in range(DATA_PIECES)}
+            self.assertEqual(mirror.import_bundle(manifest_bytes, residual), 'r2')
+            self.assertEqual(mirror.fetch('only').data, b'')
+
+    def test_six_platform_matrix_recovers_with_parity_only_losses(self):
+        with TemporaryDirectory() as temp:
+            platforms = tuple('p%d' % index for index in range(6))
+            publisher = Registry(Path(temp) / 'pub.db', platforms)
+            payload = {name: bytes((index + 1,) * 4096)
+                       for index, name in enumerate(platforms)}
+            for name in platforms:
+                publisher.stage('r1', name, b'boot')
+            publisher.activate('r1')
+            for name in platforms:
+                publisher.stage('r2', name, payload[name])
+            manifest_bytes, parts = publisher.export_bundle('r2')
+            manifest = json.loads(manifest_bytes)
+            self.assertEqual(len(manifest['platforms']), 6)
+            width = max(1, (6 * 4096 + DATA_PIECES - 1) // DATA_PIECES)
+            self.assertLessEqual(
+                len(manifest_bytes) + TOTAL_PIECES * width,
+                MANIFEST_LIMIT + TOTAL_PIECES * width)
+            mirror = Registry(Path(temp) / 'mirror.db', platforms)
+            for name in platforms:
+                mirror.stage('r1', name, b'boot')
+            mirror.activate('r1')
+            for lost in ((DATA_PIECES, DATA_PIECES + 1),
+                         (0, DATA_PIECES + PARITY_PIECES - 1)):
+                surviving = {index: piece for index, piece in parts.items()
+                             if index not in lost}
+                mirror = Registry(Path(temp) / 'mirror.db', platforms)
+                self.assertEqual(mirror.import_bundle(manifest_bytes, surviving), 'r2')
+                for name in platforms:
+                    self.assertEqual(mirror.fetch(name).data, payload[name])
+
+    def test_recovered_bytes_contradicting_manifest_are_damaged(self):
+        with TemporaryDirectory() as temp:
+            manifest_bytes, parts = self._bundle(self._publisher(temp))
+            manifest = json.loads(manifest_bytes)
+            mirror = self._mirror(temp)
+            # Trusted manifest whose artifact digest cannot match the payload:
+            # two lost pieces are recoverable from parity, but the rebuilt
+            # bytes fail the manifest summary.
+            manifest['platforms'][0]['sha256'] = '0' * 64
+            tampered = json.dumps(manifest, separators=(',', ':')).encode('utf-8')
+            surviving = {index: piece for index, piece in parts.items()
+                         if index not in (4, 5)}
+            with self.assertRaises(Damaged):
+                mirror.import_bundle(tampered, surviving)
+            self.assertEqual(mirror.fetch('amd64').revision, 'r1')
+
+    def test_name_and_artifact_limits_are_enforced(self):
+        with TemporaryDirectory() as temp:
+            publisher = self._publisher(temp)
+            with self.assertRaises(ValueError):
+                publisher.export_bundle('x' * 129)
+            path = Path(temp) / 'pub.db'
+            big = b'z' * (ARTIFACT_LIMIT + 1)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute('INSERT INTO candidates VALUES (?,?,?,?)',
+                           ('r9', 'amd64', checksum(big), big))
+                for platform in ('arm64', 'riscv64'):
+                    db.execute('INSERT INTO candidates VALUES (?,?,?,?)',
+                               ('r9', platform, checksum(b'ok'), b'ok'))
+            with self.assertRaises(Damaged):
+                publisher.export_bundle('r9')
 
 
 if __name__ == '__main__':

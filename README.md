@@ -2,6 +2,39 @@
 
 Registry.stage stores immutable bytes and a SHA-256 digest under a revision and platform. Registry.activate switches the active revision in SQLite only after every configured platform is present and verified. Registry.fetch takes an exact platform and reads verified bytes with their release provenance. A failed activation leaves the prior revision in place. Each fetch has its own database snapshot. This store retains staged revisions and does not negotiate a fallback. Each artifact is limited to 1 MiB.
 
+## Node-backed copies
+
+`Registry(path, platforms, nodes=nodes)` keeps the catalog (identities,
+promised replicas and drain progress) in SQLite but stores persistent artifact
+bytes only on 3-5 independent nodes. `nodes` is `{name: (capacity_bytes,
+driver)}`; a driver implements `read(key)` (returning bytes or raising
+`KeyError` when absent), `put(key, data)` (one atomic durable write, maybe
+losing its receipt with `TimeoutError`) and `drop(key)` (idempotent). Capacity
+counts every persistent object on the node, including temporarily unacknowledged
+ones, and is re-checked from the drivers on reopen.
+
+`stage(revision, platform, data, copies=None)` writes two byte-verified
+complete copies on distinct writable nodes, chosen by `copies` or by the
+registry. Identical bytes at two identities may share one node's stored object.
+`replicas(revision, platform)` reports the two promised nodes. `activate`
+re-quires the full matrix and verifies a copy of each artifact before switching
+the read pointer. `fetch(platform)` returns the active revision's bytes from any
+one verified copy, even while another copy is unreadable or corrupt; only when
+both fail does it raise `Damaged` (any checksum mismatch) or `Incomplete` (no
+readable copy). `discard(revision)` deletes every identity of a non-active
+revision and frees unreferenced bytes.
+
+`drain(node)` evacuates a node before it fills up and removes it from the
+writable membership: no new objects go there, reads and deletes still work, and
+every retained identity leaves with two verified copies on distinct remaining
+nodes. At most one extra copy of an identity wholly elsewhere may be relocated
+to make room. When capacity cannot be found it raises `NoSpace` and leaves
+capacities, membership and promises untouched. A drain interrupted by a lost
+`TimeoutError` receipt resumes after reopening with the same nodes (and fresh
+drivers over the same storage), reconciling pending writes from the durable
+bytes without double counting. Until it completes, reads and `replicas` keep
+working while other writers get `Conflict`.
+
 ## Run locally
 
 Python 3.9+ and the standard library. The demo stages synthetic bytes for two platform labels in a temporary database.

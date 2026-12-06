@@ -39,10 +39,16 @@ class Conflict(Exception):
     pass
 
 
+class NoSpace(Exception):
+    pass
+
+
 # A hop may upgrade at most this fraction of the platform matrix.
 MAX_PLATFORMS = 6
 # A platform may name at most this many versions across its whole DAG.
 MAX_VERSIONS = 6
+# A node-backed registry may stage at most this many identities.
+MAX_IDENTITIES = 8
 
 # Offline bundle limits.
 BUNDLE_NAME_LIMIT = 128
@@ -223,14 +229,61 @@ def _valid_bundle_name(value):
         return False
 
 
+def _valid_name(value):
+    """Node names, revisions and platforms: nonempty UTF-8 <= 128 bytes."""
+    return isinstance(value, str) and _valid_bundle_name(value)
+
+
 class Registry:
-    def __init__(self, path, platforms):
+    def __init__(self, path, platforms, nodes=None):
         self.path = path
         platforms = tuple(platforms)
         if (not platforms or any(not isinstance(p, str) or not p for p in platforms)
                 or len(set(platforms)) != len(platforms)):
             raise ValueError('expected distinct nonempty platform labels')
         self.platforms = frozenset(platforms)
+        self._nodes = None
+        self._drivers = {}
+        if nodes is not None:
+            self._nodes = self._validate_nodes(nodes, platforms)
+            self._drivers = {name: driver for name, (_capacity, driver) in self._nodes.items()}
+            with self._db(True) as db:
+                self._init_node_schema(db)
+                rows = db.execute('SELECT name,capacity FROM node_policy').fetchall()
+                current = {name: capacity for name, capacity in rows}
+                if set(current) != set(self._nodes):
+                    raise ValueError('node membership differs from registry policy')
+                for name, (capacity, _driver) in self._nodes.items():
+                    if current[name] != capacity:
+                        raise ValueError('node capacity differs from registry policy')
+            return
+        self._init_legacy(platforms)
+
+    @staticmethod
+    def _validate_nodes(nodes, platforms):
+        if not isinstance(nodes, dict) or not 3 <= len(nodes) <= 5:
+            raise ValueError('nodes must name 3 to 5 independent drivers')
+        if len(platforms) > MAX_PLATFORMS:
+            raise ValueError('at most %d platforms are supported' % MAX_PLATFORMS)
+        if any(not _valid_name(platform) for platform in platforms):
+            raise ValueError('invalid platform name')
+        checked = {}
+        for name, entry in nodes.items():
+            if not _valid_name(name):
+                raise ValueError('invalid node name')
+            if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                raise ValueError('each node must be (capacity, driver)')
+            capacity, driver = entry
+            if (not isinstance(capacity, int) or isinstance(capacity, bool)
+                    or capacity < 0):
+                raise ValueError('node capacity must be a nonnegative integer')
+            if not all(callable(getattr(driver, method, None))
+                       for method in ('read', 'put', 'drop')):
+                raise ValueError('node driver must implement read, put and drop')
+            checked[name] = (capacity, driver)
+        return checked
+
+    def _init_legacy(self, platforms):
         with self._db(True) as db:
             db.execute('CREATE TABLE IF NOT EXISTS policy (id INTEGER PRIMARY KEY CHECK(id=1), platforms TEXT)')
             policy = json.dumps(sorted(platforms))
@@ -241,13 +294,719 @@ class Registry:
                        'PRIMARY KEY(revision,platform))')
             db.execute('CREATE TABLE IF NOT EXISTS active (id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT)')
 
+    def _init_node_schema(self, db):
+        db.execute('CREATE TABLE IF NOT EXISTS node_policy '
+                   '(name TEXT PRIMARY KEY, capacity INTEGER NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS node_exits (name TEXT PRIMARY KEY)')
+        db.execute('CREATE TABLE IF NOT EXISTS node_objects '
+                   '(node TEXT, digest TEXT, key TEXT NOT NULL, size INTEGER NOT NULL, '
+                   'state TEXT NOT NULL, PRIMARY KEY(node,digest))')
+        db.execute('CREATE TABLE IF NOT EXISTS node_identities '
+                   '(revision TEXT, platform TEXT, digest TEXT NOT NULL, size INTEGER NOT NULL, '
+                   'PRIMARY KEY(revision,platform))')
+        db.execute('CREATE TABLE IF NOT EXISTS node_promises '
+                   '(revision TEXT, platform TEXT, node TEXT, '
+                   'PRIMARY KEY(revision,platform,node))')
+        db.execute('CREATE TABLE IF NOT EXISTS node_copies '
+                   '(revision TEXT, platform TEXT, node TEXT, PRIMARY KEY(revision,platform,node))')
+        db.execute('CREATE TABLE IF NOT EXISTS node_drains '
+                   '(node TEXT PRIMARY KEY, done INTEGER NOT NULL, relocations INTEGER NOT NULL DEFAULT 0)')
+        db.execute('CREATE TABLE IF NOT EXISTS active '
+                   '(id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT)')
+        for name, (capacity, _driver) in self._nodes.items():
+            db.execute('INSERT OR IGNORE INTO node_policy VALUES (?,?)', (name, capacity))
+
     @contextmanager
     def _db(self, write=False):
         with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
             yield db
 
-    def stage(self, revision, platform, data):
+    # ------------------------------------------------------------------ #
+    # Node-backed durable copies
+    #
+    # Catalog metadata (identities, promised replicas, object membership and
+    # drain progress) lives in the SQLite registry.  Persistent artifact
+    # bytes live only in the independent node drivers, addressed by a
+    # content-derived digest key.  Objects are content addressed so two
+    # identities with identical bytes may share one node's stored object.
+    # ------------------------------------------------------------------ #
+    def _require_nodes(self):
+        if self._nodes is None:
+            raise ValueError('registry has no storage nodes')
+        return self._nodes
+
+    def _driver(self, node):
+        return self._drivers[node]
+
+    @staticmethod
+    def _key_for(digest):
+        return 'sha256-' + digest
+
+    def _verify_object(self, node, key, size, digest):
+        """Return verified bytes, or ``None`` if the object is unreachable."""
+        try:
+            data = self._driver(node).read(key)
+        except (KeyError, OSError):
+            return None
+        if data is None:
+            return None
+        if not isinstance(data, bytes):
+            data = bytes(data)
+        if len(data) != size or checksum(data) != digest:
+            raise Damaged(node)
+        return data
+
+    def _reconcile_pending(self, db):
+        """Recover writes whose receipt was lost but whose bytes are durable."""
+        for node, digest, key, size in db.execute(
+                "SELECT node,digest,key,size FROM node_objects WHERE state='pending'").fetchall():
+            try:
+                data = self._driver(node).read(key)
+            except KeyError:
+                db.execute("UPDATE node_objects SET state='dropped' "
+                           "WHERE node=? AND digest=?", (node, digest))
+                continue
+            except OSError:
+                continue
+            if data is not None and len(data) == size and checksum(data) == digest:
+                db.execute("UPDATE node_objects SET state='live' WHERE node=? AND digest=?",
+                           (node, digest))
+
+    def _occupancy(self, db, node=None):
+        query = "SELECT node,SUM(size) FROM node_objects WHERE state!='dropped'"
+        params = ()
+        if node is not None:
+            query += ' AND node=?'
+            params = (node,)
+        return {name: total for name, total in db.execute(query, params).fetchall()}
+
+    def _has_space(self, db, node, digest, size):
+        row = db.execute('SELECT state FROM node_objects WHERE node=? AND digest=?',
+                         (node, digest)).fetchone()
+        if row is not None and row[0] in ('live', 'pending'):
+            return True
+        return self._occupancy(db, node).get(node, 0) + size <= self._nodes[node][0]
+
+    def _members(self, db):
+        exited = {name for (name,) in db.execute('SELECT name FROM node_exits')}
+        return [name for name in self._nodes if name not in exited]
+
+    def _writable(self, db):
+        """Writes are serialized; any unfinished drain blocks new objects."""
+        return db.execute('SELECT 1 FROM node_drains WHERE done=0').fetchone() is None
+
+    def _place(self, node, digest, size, data):
+        """Persist one complete object, sharing an existing copy when present.
+
+        A ``pending`` row is committed before the driver call, so a lost
+        receipt leaves a recoverable record.  ``NoSpace`` is decided before
+        writing.  No catalog transaction (and thus no lock) is held while the
+        driver is called, so parallel readers never wait on a slow write.
+        """
+        key = self._key_for(digest)
+        with self._db(False) as db:
+            row = db.execute('SELECT key,state FROM node_objects WHERE node=? AND digest=?',
+                             (node, digest)).fetchone()
+        if row is not None and row[1] == 'live':
+            try:
+                stored = self._driver(node).read(key)
+            except KeyError:
+                stored = None
+            if stored is not None:
+                stored = bytes(stored) if not isinstance(stored, bytes) else stored
+                if len(stored) != size or checksum(stored) != digest:
+                    raise Damaged(node)
+                return
+        with self._db(True) as db:
+            row = db.execute('SELECT state FROM node_objects WHERE node=? AND digest=?',
+                             (node, digest)).fetchone()
+            if row is None:
+                if not self._has_space(db, node, digest, size):
+                    raise NoSpace(node)
+                db.execute('INSERT INTO node_objects (node,digest,key,size,state) '
+                           "VALUES (?,?,?,?, 'pending')", (node, digest, key, size))
+            else:
+                db.execute("UPDATE node_objects SET state='pending' WHERE node=? AND digest=?",
+                           (node, digest))
+        self._driver(node).put(key, data)
+        with self._db(True) as db:
+            db.execute("UPDATE node_objects SET state='live' WHERE node=? AND digest=?",
+                       (node, digest))
+
+    def _unreferenced(self, db):
+        """Objects no identity copy or promise still references, as drops."""
+        out = []
+        for node, digest, key in db.execute(
+                "SELECT node,digest,key FROM node_objects WHERE state!='dropped'").fetchall():
+            if db.execute('SELECT 1 FROM node_copies c JOIN node_identities i '
+                          'ON i.revision=c.revision AND i.platform=c.platform '
+                          'WHERE c.node=? AND i.digest=?', (node, digest)).fetchone():
+                continue
+            if db.execute('SELECT 1 FROM node_promises p JOIN node_identities i '
+                          'ON i.revision=p.revision AND i.platform=p.platform '
+                          'WHERE p.node=? AND i.digest=?', (node, digest)).fetchone():
+                continue
+            out.append((node, digest, key))
+        return out
+
+    def _drop_objects(self, objects):
+        """Delete driver bytes, then record the drop.
+
+        A missing key is success.  Any other driver failure propagates and the
+        object row stays live, so ledger occupancy keeps matching real bytes.
+        """
+        for node, digest, key in objects:
+            try:
+                self._driver(node).drop(key)
+            except KeyError:
+                pass
+            except OSError:
+                raise
+            with self._db(True) as db:
+                db.execute("UPDATE node_objects SET state='dropped' WHERE node=? AND digest=?",
+                           (node, digest))
+
+    def _check_identity(self, revision, platform, data):
+        if (not _valid_name(revision) or platform not in self.platforms
+                or not isinstance(data, bytes) or len(data) > ARTIFACT_LIMIT):
+            raise ValueError('invalid variant')
+
+    def _identity(self, db, revision, platform):
+        return db.execute('SELECT digest,size FROM node_identities '
+                          'WHERE revision=? AND platform=?', (revision, platform)).fetchone()
+
+    def _copy_nodes(self, db, revision, platform):
+        return [node for (node,) in db.execute(
+            'SELECT node FROM node_copies WHERE revision=? AND platform=?',
+            (revision, platform))]
+
+    def _achieve(self, db, revision, platform, digest, size):
+        """Return ``(node, bytes)`` for a byte-verified copy."""
+        damaged = False
+        for node in self._copy_nodes(db, revision, platform):
+            row = db.execute('SELECT key,state FROM node_objects WHERE node=? AND digest=?',
+                             (node, digest)).fetchone()
+            if row is None or row[1] == 'dropped':
+                continue
+            try:
+                data = self._verify_object(node, row[0], size, digest)
+            except Damaged:
+                damaged = True
+                continue
+            if data is not None:
+                return node, data
+        if damaged:
+            raise Damaged(platform)
+        raise Incomplete('no readable copy for %s/%s' % (revision, platform))
+
+    def _new_pair(self, db, digest, size):
+        members = self._members(db)
+        if len(members) < 2:
+            raise NoSpace('fewer than two writable nodes')
+        rows = []
+        for node in members:
+            row = db.execute('SELECT state FROM node_objects WHERE node=? AND digest=?',
+                             (node, digest)).fetchone()
+            shared = row is not None and row[0] == 'live'
+            if shared or self._has_space(db, node, digest, size):
+                rows.append((node, 0 if shared else size))
+        occupancy = self._occupancy(db)
+        best = None
+        for i, (first, first_cost) in enumerate(rows):
+            for second, second_cost in rows[i + 1:]:
+                rank = (first_cost + second_cost,
+                        occupancy.get(first, 0) + occupancy.get(second, 0),
+                        first, second)
+                if best is None or rank < best[0]:
+                    best = (rank, (first, second))
+        if best is None:
+            raise NoSpace('no two nodes can accept the copies')
+        return best[1]
+
+    def _stage_new(self, identity, digest, data, labels):
+        size = len(data)
+        placed = []
+        try:
+            for node in labels:
+                if node not in self._nodes:
+                    raise ValueError('unknown node %r' % (node,))
+                with self._db(False) as db:
+                    if db.execute('SELECT 1 FROM node_exits WHERE name=?', (node,)).fetchone():
+                        raise Conflict('node %s has exited' % node)
+                self._place(node, digest, size, data)
+                placed.append(node)
+        finally:
+            if len(placed) < 2:
+                # Roll back a half-finished first staging.
+                drops = []
+                with self._db(True) as db:
+                    for node in placed:
+                        row = db.execute('SELECT key FROM node_objects WHERE node=? '
+                                         "AND digest=? AND state!='dropped'",
+                                         (node, digest)).fetchone()
+                        if row is not None:
+                            drops.append((node, digest, row[0]))
+                    drops.extend(self._unreferenced(db))
+                self._drop_objects(drops)
+        if len(placed) < 2:
+            raise NoSpace('no two nodes can accept the copies')
+        with self._db(True) as db:
+            if self._identity(db, identity[0], identity[1]) is not None:
+                return
+            db.execute('INSERT INTO node_identities VALUES (?,?,?,?)',
+                       (identity[0], identity[1], digest, size))
+            for node in placed:
+                db.execute('INSERT OR IGNORE INTO node_promises VALUES (?,?,?)',
+                           (identity[0], identity[1], node))
+                db.execute('INSERT OR IGNORE INTO node_copies VALUES (?,?,?)',
+                           (identity[0], identity[1], node))
+
+    def stage(self, revision, platform, data, copies=None):
+        if self._nodes is None:
+            if copies is not None:
+                raise ValueError('copies require a node-backed registry')
+            return self._legacy_stage(revision, platform, data)
+        self._check_identity(revision, platform, data)
+        digest = checksum(data)
+        identity = (revision, platform)
+        with self._db(False) as db:
+            existing = self._identity(db, revision, platform)
+        if existing is not None:
+            if existing[0] != digest:
+                raise ValueError('variant already staged with different bytes')
+            return digest
+        if copies is not None:
+            if not isinstance(copies, (tuple, list)) or len(copies) != 2:
+                raise ValueError('copies must name two distinct nodes')
+            labels = list(copies)
+            if not all(isinstance(name, str) for name in labels) or len(set(labels)) != 2:
+                raise ValueError('copies must name two distinct nodes')
+        with self._db(True) as db:
+            if not self._writable(db):
+                raise Conflict('drain in progress')
+            if db.execute('SELECT COUNT(*) FROM node_identities').fetchone()[0] \
+                    >= MAX_IDENTITIES:
+                raise ValueError('too many staged identities')
+            if copies is None:
+                labels = self._new_pair(db, digest, len(data))
+        self._stage_new(identity, digest, data, labels)
+        return digest
+
+    def activate(self, revision):
+        if self._nodes is None:
+            return self._legacy_activate(revision)
+        if not _valid_name(revision):
+            raise ValueError('invalid revision name')
+        with self._db(False) as db:
+            if not self._writable(db):
+                raise Conflict('drain in progress')
+            rows = db.execute('SELECT platform,digest,size FROM node_identities '
+                              'WHERE revision=?', (revision,)).fetchall()
+            if {platform for platform, _, _ in rows} != self.platforms:
+                raise Incomplete('release has missing variants')
+        # Verify outside the write transaction so parallel readers are not
+        # blocked behind driver I/O.
+        with self._db(False) as db:
+            for platform, digest, size in rows:
+                self._achieve(db, revision, platform, digest, size)
+        with self._db(True) as db:
+            if not self._writable(db):
+                raise Conflict('drain in progress')
+            for platform, digest, size in rows:
+                if self._identity(db, revision, platform) != (digest, size):
+                    raise Conflict('release changed during activation')
+            db.execute('INSERT OR REPLACE INTO active VALUES (1,?)', (revision,))
+
+    def fetch(self, platform):
+        if self._nodes is None:
+            return self._legacy_fetch(platform)
+        if platform not in self.platforms:
+            raise KeyError(platform)
+        with self._db(False) as db:
+            row = db.execute('SELECT revision FROM active').fetchone()
+            if row is None:
+                raise Incomplete('no active variant')
+            revision = row[0]
+            identity = self._identity(db, revision, platform)
+            if identity is None:
+                raise Incomplete('no active variant')
+            digest, size = identity
+            copies = []
+            for node in self._copy_nodes(db, revision, platform):
+                object_row = db.execute(
+                    'SELECT key,state FROM node_objects WHERE node=? AND digest=?',
+                    (node, digest)).fetchone()
+                if object_row is not None and object_row[1] == 'live':
+                    copies.append((node, object_row[0]))
+        # Read the drivers outside the catalog transaction: a migration that
+        # only needs the other copy must never wait on, or block, this read.
+        damaged = False
+        for node, key in copies:
+            try:
+                data = self._verify_object(node, key, size, digest)
+            except Damaged:
+                damaged = True
+                continue
+            if data is not None:
+                return Artifact(revision, digest, data)
+        if damaged:
+            raise Damaged(platform)
+        raise Incomplete('no readable copy')
+
+    def replicas(self, revision, platform):
+        if self._nodes is None:
+            raise ValueError('registry has no storage nodes')
+        if not _valid_name(revision) or platform not in self.platforms:
+            raise ValueError('invalid identity')
+        with self._db(False) as db:
+            if self._identity(db, revision, platform) is None:
+                raise Incomplete('unknown identity')
+            nodes = [node for (node,) in db.execute(
+                'SELECT node FROM node_promises WHERE revision=? AND platform=? '
+                'ORDER BY node', (revision, platform))]
+            return tuple(nodes)
+
+    def discard(self, revision):
+        if not _valid_name(revision):
+            raise ValueError('invalid revision name')
+        if self._nodes is None:
+            with self._db(True) as db:
+                if db.execute('SELECT revision FROM active').fetchone() == (revision,):
+                    raise Conflict('cannot discard the active revision')
+                db.execute('DELETE FROM candidates WHERE revision=?', (revision,))
+            return
+        with self._db(True) as db:
+            active = db.execute('SELECT revision FROM active').fetchone()
+            if active is not None and active[0] == revision:
+                raise Conflict('cannot discard the active revision')
+            if not self._writable(db):
+                raise Conflict('drain in progress')
+            for platform in [p for (p,) in db.execute(
+                    'SELECT platform FROM node_identities WHERE revision=?', (revision,))]:
+                db.execute('DELETE FROM node_copies WHERE revision=? AND platform=?',
+                           (revision, platform))
+                db.execute('DELETE FROM node_promises WHERE revision=? AND platform=?',
+                           (revision, platform))
+                db.execute('DELETE FROM node_identities WHERE revision=? AND platform=?',
+                           (revision, platform))
+            drops = self._unreferenced(db)
+        self._drop_objects(drops)
+
+    # ------------------------------------------------------------------ #
+    # Drain
+    # ------------------------------------------------------------------ #
+    def _plan_drain(self, node):
+        """Simulate the whole evacuation; return ``(moves, relocations)``.
+
+        Every identity touching ``node`` keeps two distinct verified copies
+        inside the remaining members, no node exceeds capacity, and at most
+        one extra copy spawns beyond the draining node.  The simulation mutates
+        per-node occupancy and per-node digest presence exactly as the real
+        copies would, so a move only frees space after its target copy exists.
+        """
+        with self._db(False) as db:
+            identities = {(revision, platform): (digest, size) for revision, platform, digest, size
+                          in db.execute('SELECT revision,platform,digest,size FROM node_identities')}
+            members = self._members(db)
+            occupancy = {name: 0 for name in members}
+            presence = {name: set() for name in members}
+            for name, digest, size in db.execute(
+                    "SELECT node,digest,size FROM node_objects WHERE state!='dropped'").fetchall():
+                if name in members:
+                    occupancy[name] += size
+                    presence[name].add(digest)
+            copies = {identity: set() for identity in identities}
+            for revision, platform, name in db.execute(
+                    'SELECT revision,platform,node FROM node_copies').fetchall():
+                if (revision, platform) in copies and name in members:
+                    copies[(revision, platform)].add(name)
+            budget_row = db.execute('SELECT relocations FROM node_drains WHERE node=?',
+                                    (node,)).fetchone()
+        if node not in members:
+            return [], []
+        budget = 1 - (budget_row[0] if budget_row else 0)
+        remaining = [name for name in members if name != node]
+        if len(remaining) < 2:
+            raise NoSpace('fewer than two nodes remain')
+
+        def shared_at(name, digest, identity):
+            return any(name in copies[other] and identities[other][0] == digest
+                       for other in identities if other != identity)
+
+        def holders(digest):
+            return [name for name in members if digest in presence[name]]
+
+        def fits(name, digest, size):
+            if digest in presence[name]:
+                return True
+            return occupancy[name] + size <= self._nodes[name][0]
+
+        def reserve(name, digest, size):
+            if digest not in presence[name]:
+                occupancy[name] += size
+                presence[name].add(digest)
+
+        def release(name, digest, size, identity):
+            """Remove an identity's copy and drop bytes no one else holds."""
+            copies[identity].discard(name)
+            if not shared_at(name, digest, identity):
+                # No other identity needs this node's object.
+                if digest in presence[name]:
+                    presence[name].discard(digest)
+                    occupancy[name] -= size
+                else:
+                    # Defensive: already unaccounted for.
+                    return
+
+        def target_for(identity, forbidden):
+            digest, size = identities[identity]
+            best = None
+            for name in remaining:
+                if name in forbidden or not fits(name, digest, size):
+                    continue
+                cost = 0 if digest in presence[name] else size
+                rank = (cost, occupancy[name], name)
+                if best is None or rank < best[0]:
+                    best = (rank, name)
+            return None if best is None else best[1]
+
+        def relocate():
+            """Free capacity by moving one untouched identity's copy."""
+            nonlocal budget
+            if budget <= 0:
+                return False
+            for identity in sorted(identities):
+                if node in copies[identity] or len(copies[identity]) < 2:
+                    continue
+                digest, size = identities[identity]
+                for source in sorted(copies[identity]):
+                    if source == node:
+                        continue
+                    if shared_at(source, digest, identity):
+                        continue
+                    for destination in remaining:
+                        if destination == source or destination in copies[identity]:
+                            continue
+                        if not fits(destination, digest, size):
+                            continue
+                        reserve(destination, digest, size)
+                        copies[identity].add(destination)
+                        release(source, digest, size, identity)
+                        budget -= 1
+                        relocations.append((identity, source, destination))
+                        return True
+            return False
+
+        relocations = []
+        moves = []
+
+        for identity in sorted(identities):
+            if node not in copies[identity]:
+                continue
+            digest, size = identities[identity]
+            secured = [name for name in copies[identity]
+                       if name != node and digest in presence[name]]
+            targets = []
+            while len(secured) < 2:
+                target = target_for(identity, set(secured))
+                if target is None:
+                    if relocate():
+                        continue
+                    raise NoSpace('capacity cannot cover the drain')
+                reserve(target, digest, size)
+                copies[identity].add(target)
+                secured.append(target)
+                targets.append(target)
+            final = {sorted(secured)[0], sorted(secured)[1]}
+            # Simulate releasing this identity's draining-node copy and any
+            # extra copies beyond the promised two.
+            release(node, digest, size, identity)
+            for extra in sorted(copies[identity]):
+                if extra in final:
+                    continue
+                release(extra, digest, size, identity)
+            moves.append({'identity': identity, 'digest': digest, 'size': size,
+                          'targets': targets, 'final': final})
+        return moves, relocations
+
+    def _apply_relocation(self, relocation):
+        identity, source, destination = relocation
+        with self._db(False) as db:
+            digest, size = self._identity(db, identity[0], identity[1])
+            nodes = self._copy_nodes(db, identity[0], identity[1])
+        data = None
+        for name in nodes:
+            if name == source:
+                continue
+            with self._db(False) as db:
+                row = db.execute('SELECT key,state FROM node_objects WHERE node=? AND digest=?',
+                                 (name, digest)).fetchone()
+            if row is None or row[1] == 'dropped':
+                continue
+            try:
+                data = self._verify_object(name, row[0], size, digest)
+            except OSError:
+                continue
+            if data is not None:
+                break
+        if data is None:
+            raise Incomplete('no verified copy to relocate')
+        self._place(destination, digest, size, data)
+        with self._db(True) as db:
+            if db.execute('SELECT 1 FROM node_exits WHERE name=?', (destination,)).fetchone():
+                raise Conflict('node %s has exited' % destination)
+            db.execute('INSERT OR IGNORE INTO node_copies VALUES (?,?,?)',
+                       (identity[0], identity[1], destination))
+            db.execute('INSERT OR IGNORE INTO node_promises VALUES (?,?,?)',
+                       (identity[0], identity[1], destination))
+            db.execute('DELETE FROM node_copies WHERE revision=? AND platform=? AND node=?',
+                       (identity[0], identity[1], source))
+            db.execute('DELETE FROM node_promises WHERE revision=? AND platform=? AND node=?',
+                       (identity[0], identity[1], source))
+            db.execute('UPDATE node_drains SET relocations=1')
+            drops = self._unreferenced(db)
+        self._drop_objects(drops)
+
+    def _apply_move(self, node, move):
+        identity = move['identity']
+        digest, size = move['digest'], move['size']
+        with self._db(False) as db:
+            source_nodes = self._copy_nodes(db, identity[0], identity[1])
+        data = None
+        for name in source_nodes:
+            if name == node:
+                continue
+            with self._db(False) as db:
+                row = db.execute('SELECT key,state FROM node_objects WHERE node=? AND digest=?',
+                                 (name, digest)).fetchone()
+            if row is None or row[1] == 'dropped':
+                continue
+            try:
+                data = self._verify_object(name, row[0], size, digest)
+            except OSError:
+                continue
+            if data is not None:
+                break
+        if data is None:
+            raise Incomplete('no verified copy can be moved')
+        added = []
+        try:
+            for target in move['targets']:
+                self._place(target, digest, size, data)
+                added.append(target)
+                with self._db(True) as db:
+                    db.execute('INSERT OR IGNORE INTO node_copies VALUES (?,?,?)',
+                               (identity[0], identity[1], target))
+        except TimeoutError:
+            # The receipt is lost, but the bytes may be durable and the
+            # object's pending row is kept so a retry reconciles it.
+            raise
+        except (OSError, NoSpace):
+            if len(added) < len(move['targets']):
+                drops = []
+                with self._db(True) as db:
+                    for target in added:
+                        db.execute('DELETE FROM node_copies WHERE revision=? AND platform=? '
+                                   'AND node=?', (identity[0], identity[1], target))
+                    drops.extend(self._unreferenced(db))
+                self._drop_objects(drops)
+            raise
+        drops = []
+        with self._db(True) as db:
+            db.execute('DELETE FROM node_promises WHERE revision=? AND platform=?',
+                       (identity[0], identity[1]))
+            for name in sorted(move['final']):
+                db.execute('INSERT INTO node_promises VALUES (?,?,?)',
+                           (identity[0], identity[1], name))
+            for name in self._copy_nodes(db, identity[0], identity[1]):
+                if name in move['final']:
+                    continue
+                db.execute('DELETE FROM node_copies WHERE revision=? AND platform=? AND node=?',
+                           (identity[0], identity[1], name))
+            drops.extend(self._unreferenced(db))
+        self._drop_objects(drops)
+
+    def drain(self, node):
+        if self._nodes is None:
+            raise ValueError('registry has no storage nodes')
+        if not isinstance(node, str) or not _valid_name(node) or node not in self._nodes:
+            raise ValueError('unknown node')
+        with self._db(True) as db:
+            row = db.execute('SELECT done FROM node_drains WHERE node=?', (node,)).fetchone()
+            if (row is not None and row[0]) or \
+                    db.execute('SELECT 1 FROM node_exits WHERE name=?', (node,)).fetchone():
+                return node
+            db.execute('INSERT OR IGNORE INTO node_drains VALUES (?,0,0)', (node,))
+            self._reconcile_pending(db)
+            other = db.execute('SELECT node FROM node_drains WHERE done=0 AND node!=?',
+                               (node,)).fetchone()
+            if other is not None:
+                raise Conflict('drain of %s is already in progress' % other[0])
+        try:
+            moves, relocations = self._plan_drain(node)
+        except NoSpace:
+            with self._db(True) as db:
+                if db.execute('SELECT relocations FROM node_drains WHERE node=?',
+                              (node,)).fetchone() == (0,):
+                    db.execute('DELETE FROM node_drains WHERE node=?', (node,))
+            raise
+        for relocation in relocations:
+            self._apply_relocation(relocation)
+        for move in moves:
+            self._apply_move(node, move)
+        drops = []
+        with self._db(True) as db:
+            self._reconcile_pending(db)
+            self._drop_unverifiable_copies(db)
+            drops.extend(self._unreferenced(db))
+        self._drop_objects(drops)
+        with self._db(False) as db:
+            remaining = db.execute("SELECT COUNT(*) FROM node_objects WHERE node=? "
+                                   "AND state!='dropped'", (node,)).fetchone()[0]
+        if remaining:
+            raise NoSpace('node still holds objects')
+        with self._db(False) as db:
+            for revision, platform, digest, size in db.execute(
+                    'SELECT revision,platform,digest,size FROM node_identities').fetchall():
+                copies = sorted(set(self._copy_nodes(db, revision, platform)))
+                if len(copies) < 2:
+                    raise Incomplete('identity lacks two distinct copies')
+                verified = 0
+                for copy in copies:
+                    row = db.execute('SELECT key,state FROM node_objects WHERE node=? AND digest=?',
+                                     (copy, digest)).fetchone()
+                    if row is None or row[1] != 'live':
+                        continue
+                    try:
+                        data = self._verify_object(copy, row[0], size, digest)
+                    except Damaged:
+                        continue
+                    if data is not None:
+                        verified += 1
+                if verified < 2:
+                    raise Incomplete('identity lacks two verified copies')
+        with self._db(True) as db:
+            db.execute('INSERT OR IGNORE INTO node_exits VALUES (?)', (node,))
+            db.execute('UPDATE node_drains SET done=1 WHERE node=?', (node,))
+        return node
+
+    def _drop_unverifiable_copies(self, db):
+        """Forget copy/promise rows whose object vanished from its node."""
+        for revision, platform, digest, size in db.execute(
+                'SELECT revision,platform,digest,size FROM node_identities').fetchall():
+            for name in self._copy_nodes(db, revision, platform):
+                row = db.execute('SELECT state FROM node_objects WHERE node=? AND digest=?',
+                                 (name, digest)).fetchone()
+                if row is not None and row[0] == 'live':
+                    continue
+                if row is None or row[0] == 'dropped':
+                    db.execute('DELETE FROM node_copies WHERE revision=? AND platform=? AND node=?',
+                               (revision, platform, name))
+                    db.execute('DELETE FROM node_promises WHERE revision=? AND platform=? AND node=?',
+                               (revision, platform, name))
+
+    def _legacy_stage(self, revision, platform, data):
         if (not isinstance(revision, str) or not revision or platform not in self.platforms
                 or not isinstance(data, bytes) or len(data) > 2**20):
             raise ValueError('invalid variant')
@@ -260,7 +1019,7 @@ class Registry:
                 raise ValueError('variant already staged with different bytes')
         return digest
 
-    def activate(self, revision):
+    def _legacy_activate(self, revision):
         with self._db(True) as db:
             rows = db.execute('SELECT platform,digest,data FROM candidates WHERE revision=?', (revision,)).fetchall()
             if {platform for platform, _, _ in rows} != self.platforms:
@@ -270,7 +1029,7 @@ class Registry:
                     raise Damaged(platform)
             db.execute('INSERT OR REPLACE INTO active VALUES (1,?)', (revision,))
 
-    def fetch(self, platform):
+    def _legacy_fetch(self, platform):
         if platform not in self.platforms:
             raise KeyError(platform)
         with self._db() as db:
@@ -283,9 +1042,6 @@ class Registry:
                 raise Damaged(platform)
             return artifact
 
-    # ------------------------------------------------------------------ #
-    # Offline full-matrix delivery
-    # ------------------------------------------------------------------ #
     def export_bundle(self, revision):
         """Serialize one revision from a single read snapshot into
         ``(manifest_bytes, {piece_index: bytes})``.

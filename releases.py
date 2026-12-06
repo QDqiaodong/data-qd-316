@@ -60,6 +60,10 @@ TOTAL_PIECES = DATA_PIECES + PARITY_PIECES
 CODEC_ID = 'reed-solomon-gf256-cauchy-v1'
 _HEX64 = re.compile(r'[0-9a-f]{64}\Z')
 
+# Online delivery limits.
+PAGE_SIZE = 4096
+MAX_VIEWS = 4
+
 
 # --------------------------------------------------------------------------- #
 # Reed-Solomon erasure coding over GF(2^8), primitive polynomial 0x11d (x^8 +
@@ -235,7 +239,7 @@ def _valid_name(value):
 
 
 class Registry:
-    def __init__(self, path, platforms, nodes=None):
+    def __init__(self, path, platforms, nodes=None, delivery_store=None):
         self.path = path
         platforms = tuple(platforms)
         if (not platforms or any(not isinstance(p, str) or not p for p in platforms)
@@ -244,6 +248,12 @@ class Registry:
         self.platforms = frozenset(platforms)
         self._nodes = None
         self._drivers = {}
+        self._delivery = None
+        if delivery_store is not None:
+            if nodes is not None:
+                raise ValueError('delivery_store and nodes are exclusive storage modes')
+            self._init_delivery(delivery_store, platforms)
+            return
         if nodes is not None:
             self._nodes = self._validate_nodes(nodes, platforms)
             self._drivers = {name: driver for name, (_capacity, driver) in self._nodes.items()}
@@ -321,6 +331,463 @@ class Registry:
         with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
             yield db
+
+    # ------------------------------------------------------------------ #
+    # Single-store online delivery mode
+    #
+    # One exclusive content-addressed store holds every persistent byte:
+    # staged artifacts live only as their 4096-byte pages (a one-page
+    # artifact and a delivery page with identical bytes share one object).
+    # The SQLite catalog keeps the page identities, delivery views and
+    # retirement ledger, but never the bytes themselves.
+    # ------------------------------------------------------------------ #
+    def _init_delivery(self, delivery_store, platforms):
+        if not isinstance(delivery_store, (tuple, list)) or len(delivery_store) != 2:
+            raise ValueError('delivery_store must be (capacity, driver)')
+        capacity, driver = delivery_store
+        if (not isinstance(capacity, int) or isinstance(capacity, bool)
+                or capacity < 0):
+            raise ValueError('delivery capacity must be a nonnegative integer')
+        if not all(callable(getattr(driver, method, None))
+                   for method in ('read', 'put', 'drop')):
+            raise ValueError('delivery driver must implement read, put and drop')
+        if len(platforms) > MAX_PLATFORMS or any(not _valid_name(p) for p in platforms):
+            raise ValueError('invalid platform matrix')
+        self._delivery = (capacity, driver)
+        labels = json.dumps(sorted(platforms))
+        with self._db(True) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS policy '
+                       '(id INTEGER PRIMARY KEY CHECK(id=1), platforms TEXT, capacity INTEGER)')
+            db.execute('INSERT OR IGNORE INTO policy VALUES (1,?,?)', (labels, capacity))
+            row = db.execute('SELECT platforms,capacity FROM policy').fetchone()
+            if row != (labels, capacity):
+                raise ValueError('platform matrix or capacity differs from registry policy')
+            db.execute('CREATE TABLE IF NOT EXISTS d_identities '
+                       '(revision TEXT, platform TEXT, digest TEXT NOT NULL, size INTEGER NOT NULL, '
+                       'PRIMARY KEY(revision,platform))')
+            db.execute('CREATE TABLE IF NOT EXISTS d_identity_pages '
+                       '(revision TEXT, platform TEXT, idx INTEGER NOT NULL, digest TEXT NOT NULL, '
+                       'size INTEGER NOT NULL, PRIMARY KEY(revision,platform,idx))')
+            db.execute('CREATE TABLE IF NOT EXISTS d_objects '
+                       '(digest TEXT PRIMARY KEY, key TEXT NOT NULL, size INTEGER NOT NULL, '
+                       'state TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS d_active '
+                       '(id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS d_views '
+                       '(id TEXT PRIMARY KEY, revision TEXT NOT NULL, manifest TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS d_view_pages '
+                       '(view TEXT, platform TEXT, idx INTEGER, digest TEXT NOT NULL, '
+                       'PRIMARY KEY(view,platform,idx))')
+            db.execute('CREATE TABLE IF NOT EXISTS d_acks '
+                       '(view TEXT, platform TEXT, idx INTEGER, digest TEXT NOT NULL, '
+                       'PRIMARY KEY(view,platform,idx))')
+            db.execute('CREATE TABLE IF NOT EXISTS d_retirements '
+                       '(revision TEXT PRIMARY KEY, done INTEGER NOT NULL DEFAULT 0)')
+        self._d_reconcile_pending()
+
+    @property
+    def _ddriver(self):
+        return self._delivery[1]
+
+    @property
+    def _dcapacity(self):
+        return self._delivery[0]
+
+    def _d_reconcile_pending(self):
+        """Recover writes whose receipt was lost but whose bytes are durable."""
+        with self._db(False) as db:
+            rows = db.execute(
+                "SELECT digest,key,size FROM d_objects WHERE state='pending'").fetchall()
+        for digest, key, size in rows:
+            try:
+                data = self._ddriver.read(key)
+            except KeyError:
+                with self._db(True) as wdb:
+                    wdb.execute("UPDATE d_objects SET state='dropped' WHERE digest=?", (digest,))
+                continue
+            except OSError:
+                continue
+            if data is None:
+                continue
+            data = bytes(data) if not isinstance(data, bytes) else data
+            if len(data) == size and checksum(data) == digest:
+                with self._db(True) as wdb:
+                    wdb.execute("UPDATE d_objects SET state='live' WHERE digest=?", (digest,))
+
+    def _d_occupancy(self, db):
+        row = db.execute("SELECT COALESCE(SUM(size),0) FROM d_objects "
+                         "WHERE state!='dropped'").fetchone()
+        return row[0]
+
+    def _d_put(self, digest, size, data):
+        """Persist one content object, reconciling any prior attempt.
+
+        A ``pending`` row is committed before the driver call, so a lost
+        write receipt leaves a recoverable record.  No catalog lock is held
+        while the driver is called, so parallel readers keep moving.
+        """
+        key = self._key_for(digest)
+        with self._db(False) as db:
+            row = db.execute('SELECT state FROM d_objects WHERE digest=?', (digest,)).fetchone()
+        if row is not None and row[0] == 'live':
+            try:
+                stored = self._ddriver.read(key)
+            except KeyError:
+                stored = None
+            if stored is not None:
+                stored = bytes(stored) if not isinstance(stored, bytes) else stored
+                if len(stored) != size or checksum(stored) != digest:
+                    raise Damaged(key)
+                return
+        with self._db(True) as db:
+            if row is None:
+                if self._d_occupancy(db) + size > self._dcapacity:
+                    raise NoSpace('delivery store is full')
+                db.execute("INSERT INTO d_objects VALUES (?,?,?, 'pending')",
+                           (digest, key, size))
+            else:
+                db.execute("UPDATE d_objects SET state='pending' WHERE digest=?", (digest,))
+        self._ddriver.put(key, data)
+        with self._db(True) as db:
+            db.execute("UPDATE d_objects SET state='live' WHERE digest=?", (digest,))
+
+    def _d_referenced_digests(self, db):
+        """Digests a retained identity or an open view's *unacked* pages need."""
+        refs = {digest for (digest,) in
+                db.execute('SELECT digest FROM d_identity_pages').fetchall()}
+        # A page stays reserved only while some open view has not acknowledged
+        # it; an acknowledgement releases that view's reservation.
+        refs.update(digest for (digest,) in db.execute(
+            'SELECT vp.digest FROM d_view_pages vp '
+            'LEFT JOIN d_acks a ON a.view=vp.view AND a.platform=vp.platform '
+            'AND a.idx=vp.idx WHERE a.view IS NULL').fetchall())
+        return refs
+
+    def _d_reclaim(self):
+        """Idempotently drop every stored object nobody still references.
+
+        The driver drop happens first and the ledger is updated afterwards,
+        so a lost drop receipt leaves the row live, matching real bytes, and
+        a retry continues the same retirement without orphaning occupancy.
+        """
+        with self._db(True) as db:
+            refs = self._d_referenced_digests(db)
+            dead = [(digest, key) for digest, key in db.execute(
+                    "SELECT digest,key FROM d_objects WHERE state!='dropped'").fetchall()
+                    if digest not in refs]
+        for digest, key in dead:
+            try:
+                self._ddriver.drop(key)
+            except KeyError:
+                pass
+            with self._db(True) as db:
+                db.execute("UPDATE d_objects SET state='dropped' WHERE digest=?", (digest,))
+
+    @staticmethod
+    def _d_pages(data):
+        return [data[i:i + PAGE_SIZE] for i in range(0, len(data), PAGE_SIZE)]
+
+    def _d_identity(self, db, revision, platform):
+        return db.execute('SELECT digest,size FROM d_identities '
+                          'WHERE revision=? AND platform=?', (revision, platform)).fetchone()
+
+    def _d_check_identity(self, revision, platform, data):
+        if (not _valid_name(revision) or platform not in self.platforms
+                or not isinstance(data, bytes) or len(data) > ARTIFACT_LIMIT):
+            raise ValueError('invalid variant')
+
+    def _d_stage(self, revision, platform, data):
+        self._d_check_identity(revision, platform, data)
+        digest = checksum(data)
+        self._d_reconcile_pending()
+        pages = self._d_pages(data)
+        with self._db(True) as db:
+            retirement = db.execute('SELECT done FROM d_retirements WHERE revision=?',
+                                    (revision,)).fetchone()
+            if retirement is not None:
+                done = retirement[0]
+                view_open = db.execute('SELECT 1 FROM d_views WHERE revision=?',
+                                       (revision,)).fetchone() is not None
+                # An unfinished retirement, or a finished one an open view still
+                # references, blocks reuse.  A finished retirement with no view
+                # frees the name and its ledger marker is forgotten.
+                if not done or view_open:
+                    raise Conflict('revision %s is retired' % revision)
+                db.execute('DELETE FROM d_retirements WHERE revision=?', (revision,))
+            existing = self._d_identity(db, revision, platform)
+            if existing is not None:
+                if existing != (digest, len(data)):
+                    raise ValueError('variant already staged with different bytes')
+            elif db.execute('SELECT COUNT(*) FROM d_identities').fetchone()[0] >= MAX_IDENTITIES:
+                raise ValueError('too many staged identities')
+            present = {d for (d,) in db.execute(
+                "SELECT digest FROM d_objects WHERE state!='dropped'").fetchall()}
+            missing = []
+            seen = set()
+            for page in pages:
+                page_digest = checksum(page)
+                if page_digest not in present and page_digest not in seen:
+                    seen.add(page_digest)
+                    missing.append((page_digest, len(page)))
+            if existing is None and self._d_occupancy(db) + sum(s for _, s in missing) \
+                    > self._dcapacity:
+                # Raising inside the transaction rolls back every catalog
+                # change, so a staging that cannot fit preserves existing data.
+                raise NoSpace('delivery store cannot hold the staged variant')
+            if existing is None:
+                db.execute('INSERT INTO d_identities VALUES (?,?,?,?)',
+                           (revision, platform, digest, len(data)))
+                for index, page in enumerate(pages):
+                    db.execute('INSERT OR IGNORE INTO d_identity_pages VALUES (?,?,?,?,?)',
+                               (revision, platform, index, checksum(page), len(page)))
+        # Persist missing page objects outside the catalog transaction so a
+        # slow driver never blocks parallel reads.
+        for index, page in enumerate(pages):
+            page_digest = checksum(page)
+            if any(page_digest == d for d, _ in missing):
+                self._d_put(page_digest, len(page), page)
+        return digest
+
+    def _d_activate(self, revision):
+        if not _valid_name(revision):
+            raise ValueError('invalid revision name')
+        self._d_reconcile_pending()
+        with self._db(False) as db:
+            if db.execute('SELECT 1 FROM d_retirements WHERE revision=?',
+                          (revision,)).fetchone():
+                raise Conflict('revision %s is retired' % revision)
+            rows = db.execute('SELECT platform FROM d_identities WHERE revision=?',
+                              (revision,)).fetchall()
+            if {platform for (platform,) in rows} != self.platforms:
+                raise Incomplete('release has missing variants')
+            needed = {}
+            for platform, in rows:
+                for page_digest, page_size in db.execute(
+                        'SELECT digest,size FROM d_identity_pages '
+                        'WHERE revision=? AND platform=? ORDER BY idx',
+                        (revision, platform)).fetchall():
+                    needed[page_digest] = page_size
+        # Verify every page's durable bytes before switching the read pointer.
+        for page_digest, page_size in sorted(needed.items()):
+            try:
+                stored = self._ddriver.read(self._key_for(page_digest))
+            except KeyError:
+                raise Incomplete('stored bytes missing for %s' % page_digest)
+            stored = bytes(stored) if not isinstance(stored, bytes) else stored
+            if len(stored) != page_size or checksum(stored) != page_digest:
+                raise Damaged(page_digest)
+        with self._db(True) as db:
+            if db.execute('SELECT 1 FROM d_retirements WHERE revision=?',
+                          (revision,)).fetchone():
+                raise Conflict('revision %s is retired' % revision)
+            if {platform for (platform,) in db.execute(
+                    'SELECT platform FROM d_identities WHERE revision=?',
+                    (revision,)).fetchall()} != self.platforms:
+                raise Incomplete('release has missing variants')
+            db.execute('INSERT OR REPLACE INTO d_active VALUES (1,?)', (revision,))
+
+    def _d_fetch(self, platform):
+        if platform not in self.platforms:
+            raise KeyError(platform)
+        with self._db(False) as db:
+            row = db.execute('SELECT revision FROM d_active').fetchone()
+            if row is None:
+                raise Incomplete('no active variant')
+            revision = row[0]
+            identity = self._d_identity(db, revision, platform)
+            if identity is None:
+                raise Incomplete('no active variant')
+            digest, size = identity
+            pages = db.execute('SELECT digest,size FROM d_identity_pages '
+                               'WHERE revision=? AND platform=? ORDER BY idx',
+                               (revision, platform)).fetchall()
+        blob = bytearray()
+        for page_digest, page_size in pages:
+            try:
+                stored = self._ddriver.read(self._key_for(page_digest))
+            except KeyError:
+                raise Incomplete('missing page for %s' % platform)
+            stored = bytes(stored) if not isinstance(stored, bytes) else stored
+            if len(stored) != page_size or checksum(stored) != page_digest:
+                raise Damaged(platform)
+            blob.extend(stored)
+        if checksum(bytes(blob)) != digest or len(blob) != size:
+            raise Damaged(platform)
+        return Artifact(revision, digest, bytes(blob))
+
+    # ------------------------------------------------------------------ #
+    # Delivery views
+    # ------------------------------------------------------------------ #
+    def begin_delivery(self):
+        if self._delivery is None:
+            raise ValueError('online delivery requires a delivery_store registry')
+        self._d_reconcile_pending()
+        with self._db(True) as db:
+            active = db.execute('SELECT revision FROM d_active').fetchone()
+            if active is None:
+                raise Incomplete('no active revision')
+            revision = active[0]
+            if db.execute('SELECT COUNT(*) FROM d_views').fetchone()[0] >= MAX_VIEWS:
+                raise ValueError('at most %d delivery views may be open' % MAX_VIEWS)
+            entries = {}
+            for platform in sorted(self.platforms):
+                identity = self._d_identity(db, revision, platform)
+                if identity is None:
+                    raise Incomplete('no active variant')
+                artifact_digest, size = identity
+                pages = [page_digest for (page_digest,) in db.execute(
+                    'SELECT digest FROM d_identity_pages WHERE revision=? AND platform=? '
+                    'ORDER BY idx', (revision, platform)).fetchall()]
+                entries[platform] = {'size': size, 'sha256': artifact_digest,
+                                     'pages': pages}
+            view_id = uuid.uuid4().hex
+            manifest = {'id': view_id, 'revision': revision, 'platforms': entries}
+            db.execute('INSERT INTO d_views VALUES (?,?,?)',
+                       (view_id, revision, json.dumps(manifest, ensure_ascii=False)))
+            for platform in sorted(self.platforms):
+                for index, page_digest in enumerate(entries[platform]['pages']):
+                    db.execute('INSERT INTO d_view_pages VALUES (?,?,?,?)',
+                               (view_id, platform, index, page_digest))
+        return manifest
+
+    def _d_view(self, db, view_id):
+        row = db.execute('SELECT revision,manifest FROM d_views WHERE id=?',
+                         (view_id,)).fetchone()
+        if row is None:
+            return None
+        return row[0], json.loads(row[1])
+
+    def read_page(self, view_id, platform, index):
+        if self._delivery is None:
+            raise ValueError('online delivery requires a delivery_store registry')
+        if not _valid_name(view_id) or not _valid_name(platform):
+            raise ValueError('invalid view or platform')
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            raise ValueError('invalid page index')
+        with self._db(False) as db:
+            view = self._d_view(db, view_id)
+            if view is None:
+                raise Incomplete('unknown delivery view')
+            _revision, manifest = view
+            entry = manifest['platforms'].get(platform)
+            if entry is None:
+                raise ValueError('unknown platform for view')
+            if index >= len(entry['pages']):
+                raise ValueError('page index out of range')
+            if db.execute('SELECT 1 FROM d_acks WHERE view=? AND platform=? AND idx=?',
+                          (view_id, platform, index)).fetchone():
+                raise Conflict('page already acknowledged')
+            page_digest = entry['pages'][index]
+            obj = db.execute("SELECT key,size,state FROM d_objects WHERE digest=?",
+                             (page_digest,)).fetchone()
+        if obj is None or obj[2] == 'dropped':
+            raise Incomplete('page is no longer retained')
+        key, page_size, _state = obj
+        try:
+            data = self._ddriver.read(key)
+        except KeyError:
+            raise Incomplete('page is no longer retained')
+        data = bytes(data) if not isinstance(data, bytes) else data
+        if len(data) != page_size or checksum(data) != page_digest:
+            raise Damaged('stored page fails its manifest digest')
+        return (view_id, platform, index, data)
+
+    def ack_page(self, receipt):
+        if self._delivery is None:
+            raise ValueError('online delivery requires a delivery_store registry')
+        if not isinstance(receipt, (tuple, list)) or len(receipt) != 4:
+            raise ValueError('receipt must be (id, platform, index, sha256)')
+        view_id, platform, index, digest = receipt
+        if not _valid_name(view_id) or not _valid_name(platform):
+            raise ValueError('invalid view or platform')
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            raise ValueError('invalid page index')
+        if not isinstance(digest, str) or _HEX64.match(digest) is None:
+            raise ValueError('invalid page digest')
+        with self._db(False) as db:
+            view = self._d_view(db, view_id)
+            if view is None:
+                raise Incomplete('unknown delivery view')
+            _revision, manifest = view
+            entry = manifest['platforms'].get(platform)
+            if entry is None:
+                raise ValueError('unknown platform for view')
+            if index >= len(entry['pages']):
+                raise ValueError('page index out of range')
+            if digest != entry['pages'][index]:
+                raise Damaged('receipt digest does not match the manifest')
+            already = db.execute('SELECT 1 FROM d_acks WHERE view=? AND platform=? AND idx=?',
+                                 (view_id, platform, index)).fetchone()
+        if already is not None:
+            return
+        with self._db(True) as db:
+            db.execute('INSERT OR IGNORE INTO d_acks VALUES (?,?,?,?)',
+                       (view_id, platform, index, digest))
+        # Reclaim only what no retained identity needs; while the revision is
+        # still staged its own page references keep the body intact, so this
+        # frees bytes once the revision has been retired.
+        self._d_reclaim()
+
+    def close_delivery(self, view_id):
+        if self._delivery is None:
+            raise ValueError('online delivery requires a delivery_store registry')
+        if not _valid_name(view_id):
+            raise ValueError('invalid view id')
+        with self._db(True) as db:
+            row = db.execute('SELECT revision FROM d_views WHERE id=?',
+                             (view_id,)).fetchone()
+            if row is None:
+                raise Incomplete('unknown delivery view')
+            revision = row[0]
+            db.execute('DELETE FROM d_acks WHERE view=?', (view_id,))
+            db.execute('DELETE FROM d_view_pages WHERE view=?', (view_id,))
+            db.execute('DELETE FROM d_views WHERE id=?', (view_id,))
+            # When the last view of a retired revision closes, nothing can
+            # reference the revision any more and its name becomes reusable.
+            if db.execute('SELECT 1 FROM d_views WHERE revision=?',
+                          (revision,)).fetchone() is None:
+                db.execute('DELETE FROM d_retirements WHERE revision=? AND done=1',
+                           (revision,))
+        self._d_reclaim()
+
+    def retire(self, revision):
+        if self._delivery is None:
+            raise ValueError('retire requires a delivery_store registry')
+        if not _valid_name(revision):
+            raise ValueError('invalid revision name')
+        self._d_reconcile_pending()
+        with self._db(True) as db:
+            active = db.execute('SELECT revision FROM d_active').fetchone()
+            if active is not None and active[0] == revision:
+                raise Conflict('cannot retire the active revision')
+            known = db.execute('SELECT 1 FROM d_identities WHERE revision=? LIMIT 1',
+                               (revision,)).fetchone()
+            recorded = db.execute('SELECT done FROM d_retirements WHERE revision=?',
+                                  (revision,)).fetchone()
+            if known is None and recorded is None:
+                raise Incomplete('unknown revision')
+            if recorded is not None and recorded[0] == 1 and db.execute(
+                    'SELECT 1 FROM d_views WHERE revision=?',
+                    (revision,)).fetchone() is None:
+                # A fully completed retirement with no lingering view is a
+                # successful no-op when retried.
+                return
+            if recorded is None:
+                # The row exists for the whole resumable job, so every other
+                # mutation sees a recorded retirement and raises Conflict.
+                db.execute('INSERT INTO d_retirements (revision,done) VALUES (?,0)',
+                           (revision,))
+            db.execute('DELETE FROM d_identity_pages WHERE revision=?', (revision,))
+            db.execute('DELETE FROM d_identities WHERE revision=?', (revision,))
+        self._d_reclaim()
+        with self._db(True) as db:
+            # Reclaim left only objects some open view still has unacked, so
+            # the revision's own body is fully gone: the job is complete.  The
+            # row stays as the reusable name marker until close_delivery or a
+            # fresh stage of that name clears it.
+            db.execute('UPDATE d_retirements SET done=1 WHERE revision=?', (revision,))
+        self._d_reclaim()
+
 
     # ------------------------------------------------------------------ #
     # Node-backed durable copies
@@ -563,6 +1030,10 @@ class Registry:
                            (identity[0], identity[1], node))
 
     def stage(self, revision, platform, data, copies=None):
+        if self._delivery is not None:
+            if copies is not None:
+                raise ValueError('copies require a node-backed registry')
+            return self._d_stage(revision, platform, data)
         if self._nodes is None:
             if copies is not None:
                 raise ValueError('copies require a node-backed registry')
@@ -594,6 +1065,8 @@ class Registry:
         return digest
 
     def activate(self, revision):
+        if self._delivery is not None:
+            return self._d_activate(revision)
         if self._nodes is None:
             return self._legacy_activate(revision)
         if not _valid_name(revision):
@@ -619,6 +1092,8 @@ class Registry:
             db.execute('INSERT OR REPLACE INTO active VALUES (1,?)', (revision,))
 
     def fetch(self, platform):
+        if self._delivery is not None:
+            return self._d_fetch(platform)
         if self._nodes is None:
             return self._legacy_fetch(platform)
         if platform not in self.platforms:
@@ -670,6 +1145,8 @@ class Registry:
     def discard(self, revision):
         if not _valid_name(revision):
             raise ValueError('invalid revision name')
+        if self._delivery is not None:
+            raise ValueError('delivery_store registries retire revisions instead of discarding them')
         if self._nodes is None:
             with self._db(True) as db:
                 if db.execute('SELECT revision FROM active').fetchone() == (revision,):
@@ -1591,3 +2068,158 @@ def _is_acyclic(graph):
             if indegree[target] == 0:
                 queue.append(target)
     return seen == len(indegree)
+
+
+# --------------------------------------------------------------------------- #
+# Online delivery manifest
+# --------------------------------------------------------------------------- #
+def _parse_delivery_manifest(manifest):
+    """Strictly validate a delivery manifest and return its plain dict.
+
+    The manifest travels through a trusted channel, so structural problems
+    raise ``ValueError``; page-byte contradictions discovered later raise
+    ``Damaged``.
+    """
+    if isinstance(manifest, (bytes, bytearray)):
+        try:
+            document = json.loads(bytes(manifest).decode('utf-8'),
+                                  object_pairs_hook=_reject_duplicate_keys)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError('manifest must be a JSON document')
+    elif isinstance(manifest, str):
+        try:
+            document = json.loads(manifest, object_pairs_hook=_reject_duplicate_keys)
+        except json.JSONDecodeError:
+            raise ValueError('manifest must be a JSON document')
+    elif isinstance(manifest, dict):
+        document = manifest
+    else:
+        raise ValueError('manifest must be a JSON object')
+    if set(document) != {'id', 'revision', 'platforms'}:
+        raise ValueError('manifest has missing or unexpected fields')
+    view_id, revision = document['id'], document['revision']
+    if not _valid_name(view_id) or not _valid_name(revision):
+        raise ValueError('invalid manifest id or revision')
+    raw_platforms = document['platforms']
+    if not isinstance(raw_platforms, dict) or not 1 <= len(raw_platforms) <= MAX_PLATFORMS:
+        raise ValueError('manifest must name 1 to %d platforms' % MAX_PLATFORMS)
+    seen = set()
+    parsed = {}
+    for name, entry in raw_platforms.items():
+        if not _valid_name(name) or name in seen:
+            raise ValueError('invalid or repeated platform name')
+        seen.add(name)
+        if not isinstance(entry, dict) or set(entry) != {'size', 'sha256', 'pages'}:
+            raise ValueError('each platform entry needs size, sha256 and pages')
+        size = entry['size']
+        if not isinstance(size, int) or isinstance(size, bool) or not 0 <= size <= ARTIFACT_LIMIT:
+            raise ValueError('artifact size out of range')
+        digest = entry['sha256']
+        if not isinstance(digest, str) or _HEX64.match(digest) is None:
+            raise ValueError('artifact sha256 must be 64 lowercase hex characters')
+        pages = entry['pages']
+        if not isinstance(pages, list):
+            raise ValueError('pages must be a list of page digests')
+        expected_pages = 0 if size == 0 else (size + PAGE_SIZE - 1) // PAGE_SIZE
+        if len(pages) != expected_pages:
+            raise ValueError('page count does not match artifact size')
+        for index, page_digest in enumerate(pages):
+            if not isinstance(page_digest, str) or _HEX64.match(page_digest) is None:
+                raise ValueError('page sha256 must be 64 lowercase hex characters')
+            expected_length = min(PAGE_SIZE, size - index * PAGE_SIZE)
+            if expected_length <= 0:
+                raise ValueError('page count does not match artifact size')
+        parsed[name] = {'size': size, 'sha256': digest, 'pages': list(pages)}
+    return {'id': view_id, 'revision': revision, 'platforms': parsed}
+
+
+def _reject_duplicate_keys(pairs):
+    seen = set()
+    for key, _ in pairs:
+        if key in seen:
+            raise ValueError('duplicate manifest key %r' % key)
+        seen.add(key)
+    return dict(pairs)
+
+
+class Receiver:
+    """Persistent build-side receiver for one fixed delivery manifest."""
+
+    def __init__(self, path, manifest):
+        self.path = path
+        self.manifest = _parse_delivery_manifest(manifest)
+        self.view_id = self.manifest['id']
+        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS receiver_policy '
+                       '(id INTEGER PRIMARY KEY CHECK(id=1), view_id TEXT, manifest TEXT)')
+            stored_manifest = json.dumps(self.manifest, ensure_ascii=False,
+                                         separators=(',', ':'))
+            db.execute('INSERT OR IGNORE INTO receiver_policy VALUES (1,?,?)',
+                       (self.view_id, stored_manifest))
+            row = db.execute('SELECT view_id,manifest FROM receiver_policy').fetchone()
+            if row[0] != self.view_id or json.loads(row[1]) != self.manifest:
+                raise ValueError('receiver storage belongs to a different manifest')
+            db.execute('CREATE TABLE IF NOT EXISTS receiver_pages '
+                       '(platform TEXT, idx INTEGER, data BLOB NOT NULL, '
+                       'PRIMARY KEY(platform,idx))')
+
+    def _entry(self, platform):
+        return self.manifest['platforms'].get(platform)
+
+    def accept(self, page):
+        if not isinstance(page, (tuple, list)) or len(page) != 4:
+            raise ValueError('page must be (id, platform, index, bytes)')
+        view_id, platform, index, data = page
+        if not _valid_name(view_id) or not _valid_name(platform):
+            raise ValueError('invalid view id or platform')
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            raise ValueError('invalid page index')
+        if not isinstance(data, bytes):
+            raise ValueError('page payload must be bytes')
+        if view_id != self.view_id:
+            raise Conflict('page belongs to a different delivery view')
+        entry = self._entry(platform)
+        if entry is None:
+            raise ValueError('unknown platform for manifest')
+        if index >= len(entry['pages']):
+            raise ValueError('page index out of range')
+        expected_length = min(PAGE_SIZE, entry['size'] - index * PAGE_SIZE)
+        if len(data) != expected_length:
+            raise Damaged('page length does not match the manifest')
+        page_digest = checksum(data)
+        if page_digest != entry['pages'][index]:
+            raise Damaged('page digest does not match the manifest')
+        with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
+            existing = db.execute('SELECT data FROM receiver_pages WHERE platform=? AND idx=?',
+                                  (platform, index)).fetchone()
+            if existing is not None:
+                if bytes(existing[0]) != data:
+                    raise Damaged('stored page contradicts the manifest')
+            else:
+                db.execute('INSERT INTO receiver_pages VALUES (?,?,?)',
+                           (platform, index, data))
+        return (self.view_id, platform, index, page_digest)
+
+    def fetch(self, platform):
+        if not _valid_name(platform):
+            raise ValueError('invalid platform')
+        entry = self._entry(platform)
+        if entry is None:
+            raise KeyError(platform)
+        with closing(sqlite3.connect(self.path, timeout=3)) as db:
+            rows = db.execute('SELECT idx,data FROM receiver_pages WHERE platform=?',
+                              (platform,)).fetchall()
+        held = {index: bytes(data) for index, data in rows}
+        if len(held) != len(entry['pages']):
+            raise Incomplete('delivery view is missing pages')
+        blob = bytearray()
+        for index in range(len(entry['pages'])):
+            data = held[index]
+            if len(data) != min(PAGE_SIZE, entry['size'] - index * PAGE_SIZE) \
+                    or checksum(data) != entry['pages'][index]:
+                raise Damaged('stored page contradicts the manifest')
+            blob.extend(data)
+        result = bytes(blob)
+        if len(result) != entry['size'] or checksum(result) != entry['sha256']:
+            raise Damaged('assembled artifact fails its manifest digest')
+        return Artifact(self.manifest['revision'], entry['sha256'], result)
